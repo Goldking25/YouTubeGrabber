@@ -4,6 +4,7 @@ jobs.json
 # python
 __pycache__/
 *.pyc
+.venv/
 
 # downloads (never commit media)
 downloads/
