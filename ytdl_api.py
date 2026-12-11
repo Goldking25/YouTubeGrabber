@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -37,6 +38,21 @@ DEFAULT_OUT = Path.home() / "Downloads" / "ytgrab"
 OUTPUT_DIR = DEFAULT_OUT
 
 MAX_CONCURRENT = 1  # how many downloads run at once; the rest wait in queue
+
+# YouTube throttles/429s clients that download too fast. Wait this many seconds
+# after a download ends before starting the next queued one, sleep between
+# items inside a playlist (yt-dlp --sleep-interval) and between network
+# requests during extraction (yt-dlp --sleep-requests).
+JOB_DELAY = 20
+ITEM_SLEEP = 10
+REQUEST_SLEEP = 1
+RATE_LIMIT_WAIT = 30 * 60  # pause the whole queue this long after a 429
+COOKIES_FROM_BROWSER = ""  # e.g. "chrome", "edge", "firefox:default-release"
+COOKIES_FILE = ""          # path to a Netscape cookies.txt
+COOLDOWN_UNTIL = 0.0
+DISPATCH_TIMER: threading.Timer | None = None
+
+RATE_LIMIT_HINTS = ("rate-limited", "not a bot", "http error 429", "too many requests")
 
 JOBS: dict[str, dict] = {}
 PROCS: dict[str, subprocess.Popen] = {}
@@ -71,6 +87,16 @@ def build_cmd(url: str, mode: str, outdir: Path, limit: int = 0) -> list[str]:
     cmd = [sys.executable, "-m", "yt_dlp", "--newline", "--progress",
            "-o", str(outdir / "%(title)s.%(ext)s"), "--windows-filenames",
            "--trim-filenames", "180", "--no-restrict-filenames"]
+    if ITEM_SLEEP > 0:
+        # sleep between playlist items to avoid YouTube rate limiting (HTTP 429)
+        cmd += ["--sleep-interval", str(ITEM_SLEEP)]
+    if REQUEST_SLEEP > 0:
+        # also pace metadata/API requests during extraction
+        cmd += ["--sleep-requests", str(REQUEST_SLEEP)]
+    if COOKIES_FROM_BROWSER:
+        cmd += ["--cookies-from-browser", COOKIES_FROM_BROWSER]
+    if COOKIES_FILE:
+        cmd += ["--cookies", COOKIES_FILE]
     if mode == "audio":
         cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "192"]
     else:
@@ -81,10 +107,16 @@ def build_cmd(url: str, mode: str, outdir: Path, limit: int = 0) -> list[str]:
     return cmd
 
 
+def is_rate_limited(msg: str) -> bool:
+    m = (msg or "").lower()
+    return any(hint in m for hint in RATE_LIMIT_HINTS)
+
+
 def monitor(job_id: str, proc: subprocess.Popen, outdir: Path):
     j = JOBS[job_id]
     merging = False
     last_error = ""
+    rate_limited = False
     for raw in proc.stdout:
         line = raw.decode("utf-8", "replace").strip()
         if line.startswith("ERROR") or line.startswith("WARNING"):
@@ -129,8 +161,10 @@ def monitor(job_id: str, proc: subprocess.Popen, outdir: Path):
         else:
             j["status"] = "error"
             j["error"] = last_error or f"yt-dlp exited with code {proc.returncode}"
+            rate_limited = is_rate_limited(j["error"])
     PROCS.pop(job_id, None)
     save_jobs()
+    cooldown(RATE_LIMIT_WAIT if rate_limited and RATE_LIMIT_WAIT > 0 else None)
     dispatch()  # start the next queued job, if any
 
 
@@ -138,10 +172,32 @@ def running_count() -> int:
     return sum(1 for p in PROCS.values() if p.poll() is None)
 
 
+def cooldown(seconds: int | None = None):
+    """Arm the pause that keeps consecutive downloads under YouTube's rate limit.
+
+    Defaults to JOB_DELAY; pass a larger value after a detected 429/bot check."""
+    global COOLDOWN_UNTIL
+    wait = JOB_DELAY if seconds is None else seconds
+    if wait > 0:
+        COOLDOWN_UNTIL = time.time() + wait
+
+
 def dispatch():
     """Move queued jobs into 'downloading' while slots are free (FIFO)."""
-    while True:
-        with LOCK:
+    global DISPATCH_TIMER
+    with LOCK:
+        # any previously scheduled attempt is superseded by this one
+        if DISPATCH_TIMER is not None:
+            DISPATCH_TIMER.cancel()
+            DISPATCH_TIMER = None
+        wait = COOLDOWN_UNTIL - time.time()
+        if wait > 0:
+            # still cooling down after the last download -> retry when it ends
+            DISPATCH_TIMER = threading.Timer(wait, dispatch)
+            DISPATCH_TIMER.daemon = True
+            DISPATCH_TIMER.start()
+            return
+        while True:
             if running_count() >= MAX_CONCURRENT:
                 return
             nxt = None
@@ -289,6 +345,7 @@ def stop(job_id: str, delete: bool = True):
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
+        cooldown()
     deleted = 0
     if delete and outdir.is_dir():
         for p in list(outdir.glob("*.part")) + list(outdir.glob("*.ytdl")) + list(outdir.glob("*.tmp")):
@@ -328,15 +385,42 @@ def status():
 
 
 def main():
-    global OUTPUT_DIR
+    global OUTPUT_DIR, JOB_DELAY, ITEM_SLEEP, REQUEST_SLEEP, RATE_LIMIT_WAIT
+    global COOKIES_FROM_BROWSER, COOKIES_FILE
     parser = argparse.ArgumentParser(description="YouTubeGrabber web UI")
     parser.add_argument("--out", default=str(OUTPUT_DIR), help="default download folder")
     parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument("--delay", type=int, default=os.environ.get("YTDL_DELAY", "20"),
+                        help="seconds to wait between queued downloads (default 20, 0 = off)")
+    parser.add_argument("--item-sleep", type=int, default=os.environ.get("YTDL_ITEM_SLEEP", "10"),
+                        help="seconds to wait between playlist items (default 10, 0 = off)")
+    parser.add_argument("--request-sleep", type=int, default=os.environ.get("YTDL_REQUEST_SLEEP", "1"),
+                        help="seconds between yt-dlp network requests (default 1, 0 = off)")
+    parser.add_argument("--rate-limit-wait", type=int, default=os.environ.get("YTDL_RATE_LIMIT_WAIT", "1800"),
+                        help="seconds to pause the queue after a rate-limit error (default 1800)")
+    parser.add_argument("--cookies-from-browser", default=os.environ.get("YTDL_COOKIES_FROM_BROWSER", ""),
+                        help="read cookies from a browser, e.g. edge or chrome or firefox:PROFILE")
+    parser.add_argument("--cookies", default=os.environ.get("YTDL_COOKIES", ""),
+                        help="path to a Netscape cookies.txt file")
     args = parser.parse_args()
     OUTPUT_DIR = Path(args.out).expanduser().resolve()
+    JOB_DELAY = max(0, args.delay)
+    ITEM_SLEEP = max(0, args.item_sleep)
+    REQUEST_SLEEP = max(0, args.request_sleep)
+    RATE_LIMIT_WAIT = max(0, args.rate_limit_wait)
+    COOKIES_FROM_BROWSER = args.cookies_from_browser.strip()
+    COOKIES_FILE = args.cookies.strip()
     load_jobs()
     dispatch()  # resume any queued jobs from a previous session
     print(f"\n  YouTubeGrabber  ->  default folder: {OUTPUT_DIR}")
+    print(f"  Rate limit pause: {JOB_DELAY}s between jobs, {ITEM_SLEEP}s between playlist items, "
+          f"{REQUEST_SLEEP}s between requests")
+    if COOKIES_FROM_BROWSER:
+        print(f"  Cookies: browser '{COOKIES_FROM_BROWSER}'")
+    elif COOKIES_FILE:
+        print(f"  Cookies: {COOKIES_FILE}")
+    else:
+        print("  Cookies: none (add --cookies-from-browser edge if YouTube asks you to sign in)")
     print(f"  Open http://localhost:{args.port} in your browser\n")
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
